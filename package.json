@@ -1,0 +1,20 @@
+{
+  "name": "iway-erp",
+  "version": "1.0.0",
+  "description": "I-way Grocery ERP: POS, inventory, purchases, manufacturing, customers and reports",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node test/smoke.js"
+  },
+  "license": "UNLICENSED",
+  "private": true,
+  "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "express": "^5.3.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
