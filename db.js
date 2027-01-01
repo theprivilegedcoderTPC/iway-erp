@@ -1,54 +1,138 @@
-// Database layer: libSQL (SQLite-compatible).
-//  - Locally it uses a file (data/iway.db), so `npm start` works offline.
-//  - On Vercel it uses Turso (hosted SQLite) via TURSO_DATABASE_URL + TURSO_AUTH_TOKEN.
+
+'use strict';
+
+// ============================================================
+// I-WAY ERP DATABASE LAYER
+// ============================================================
+// Supports:
+// 1. Local SQLite database for development.
+// 2. Turso/libSQL database for Vercel deployment.
+// 3. Safe database initialization.
+// 4. Transaction handling.
+// 5. Password hashing and verification.
+// 6. Compatibility with db-advanced.js migrations.
+//
+// Advanced ERP tables and migrations remain in db-advanced.js.
+// ============================================================
+
 const { createClient } = require('@libsql/client');
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 
+// ------------------------------------------------------------
+// DATABASE CONNECTION
+// ------------------------------------------------------------
+
 const onVercel = !!process.env.VERCEL;
+
 let url = process.env.TURSO_DATABASE_URL;
 let DB_FILE = null;
+
 if (!url) {
-  if (onVercel) throw new Error('TURSO_DATABASE_URL is not set. Add it (and TURSO_AUTH_TOKEN) in the Vercel project settings.');
-  const DATA_DIR = process.env.IWAY_DATA_DIR || path.join(__dirname, 'data');
+  if (onVercel) {
+    throw new Error(
+      'TURSO_DATABASE_URL is not set. Add TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in Vercel project settings.'
+    );
+  }
+
+  const DATA_DIR =
+    process.env.IWAY_DATA_DIR ||
+    path.join(__dirname, 'data');
+
   fs.mkdirSync(DATA_DIR, { recursive: true });
+
   DB_FILE = path.join(DATA_DIR, 'iway.db');
   url = 'file:' + DB_FILE;
 }
-const client = createClient({ url, authToken: process.env.TURSO_AUTH_TOKEN });
 
-// Turn an executor (the client itself or an open transaction) into get/all/run helpers.
-function wrap(ex) {
-  const exec = (sql, args) => ex.execute({ sql, args: (args || []).map((a) => (a === undefined ? null : a)) });
-  const objs = (rs) => rs.rows.map((r) => { const o = {}; rs.columns.forEach((c, i) => { o[c] = r[i]; }); return o; });
+const client = createClient({
+  url,
+  authToken: process.env.TURSO_AUTH_TOKEN,
+});
+
+// ------------------------------------------------------------
+// DATABASE EXECUTOR
+// ------------------------------------------------------------
+
+function wrap(executor) {
+  const execute = (sql, args) =>
+    executor.execute({
+      sql,
+      args: (args || []).map((value) =>
+        value === undefined ? null : value
+      ),
+    });
+
+  const toObjects = (result) =>
+    result.rows.map((row) => {
+      const object = {};
+
+      result.columns.forEach((column, index) => {
+        object[column] = row[index];
+      });
+
+      return object;
+    });
+
   return {
-    async all(sql, ...args) { return objs(await exec(sql, args)); },
-    async get(sql, ...args) { return objs(await exec(sql, args))[0]; },
+    async all(sql, ...args) {
+      return toObjects(await execute(sql, args));
+    },
+
+    async get(sql, ...args) {
+      return toObjects(await execute(sql, args))[0];
+    },
+
     async run(sql, ...args) {
-      const rs = await exec(sql, args);
-      return { changes: rs.rowsAffected, lastInsertRowid: rs.lastInsertRowid == null ? null : Number(rs.lastInsertRowid) };
+      const result = await execute(sql, args);
+
+      return {
+        changes: result.rowsAffected,
+        lastInsertRowid:
+          result.lastInsertRowid == null
+            ? null
+            : Number(result.lastInsertRowid),
+      };
     },
   };
 }
+
 const db = wrap(client);
 
-// Run fn(t) inside one write transaction. Any error rolls everything back.
-async function tx(fn) {
-  const t = await client.transaction('write');
+// ------------------------------------------------------------
+// TRANSACTION HELPER
+// ------------------------------------------------------------
+
+async function tx(callback) {
+  const transaction = await client.transaction('write');
+
   try {
-    const out = await fn(wrap(t));
-    await t.commit();
-    return out;
-  } catch (e) {
-    try { await t.rollback(); } catch { /* already closed */ }
-    throw e;
+    const result = await callback(wrap(transaction));
+
+    await transaction.commit();
+
+    return result;
+  } catch (error) {
+    try {
+      await transaction.rollback();
+    } catch {
+      // Transaction may already be closed.
+    }
+
+    throw error;
   } finally {
-    t.close();
+    transaction.close();
   }
 }
 
+// ------------------------------------------------------------
+// CORE DATABASE SCHEMA
+// ------------------------------------------------------------
+
 const SCHEMA = `
+PRAGMA foreign_keys = ON;
+
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT UNIQUE NOT NULL,
@@ -57,16 +141,23 @@ CREATE TABLE IF NOT EXISTS users (
   role TEXT NOT NULL DEFAULT 'cashier',
   active INTEGER NOT NULL DEFAULT 1
 );
+
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+
 CREATE TABLE IF NOT EXISTS categories (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT UNIQUE NOT NULL
 );
+
 CREATE TABLE IF NOT EXISTS products (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   sku TEXT UNIQUE,
@@ -85,8 +176,13 @@ CREATE TABLE IF NOT EXISTS products (
   active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode);
-CREATE INDEX IF NOT EXISTS idx_products_name ON products(name);
+
+CREATE INDEX IF NOT EXISTS idx_products_barcode
+ON products(barcode);
+
+CREATE INDEX IF NOT EXISTS idx_products_name
+ON products(name);
+
 CREATE TABLE IF NOT EXISTS batches (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   product_id INTEGER NOT NULL REFERENCES products(id),
@@ -98,22 +194,30 @@ CREATE TABLE IF NOT EXISTS batches (
   source_id INTEGER,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-CREATE INDEX IF NOT EXISTS idx_batches_product ON batches(product_id, expiry_date);
+
+CREATE INDEX IF NOT EXISTS idx_batches_product
+ON batches(product_id, expiry_date);
+
 CREATE TABLE IF NOT EXISTS suppliers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
-  phone TEXT, gstin TEXT, address TEXT,
+  phone TEXT,
+  gstin TEXT,
+  address TEXT,
   balance REAL NOT NULL DEFAULT 0,
   active INTEGER NOT NULL DEFAULT 1
 );
+
 CREATE TABLE IF NOT EXISTS customers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
-  phone TEXT, address TEXT,
+  phone TEXT,
+  address TEXT,
   balance REAL NOT NULL DEFAULT 0,
   points INTEGER NOT NULL DEFAULT 0,
   active INTEGER NOT NULL DEFAULT 1
 );
+
 CREATE TABLE IF NOT EXISTS purchases (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   supplier_id INTEGER REFERENCES suppliers(id),
@@ -127,6 +231,7 @@ CREATE TABLE IF NOT EXISTS purchases (
   user_id INTEGER,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
 CREATE TABLE IF NOT EXISTS purchase_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   purchase_id INTEGER NOT NULL REFERENCES purchases(id),
@@ -137,6 +242,7 @@ CREATE TABLE IF NOT EXISTS purchase_items (
   gst_rate REAL NOT NULL DEFAULT 0,
   amount REAL NOT NULL
 );
+
 CREATE TABLE IF NOT EXISTS sales (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   invoice_no TEXT UNIQUE NOT NULL,
@@ -155,7 +261,10 @@ CREATE TABLE IF NOT EXISTS sales (
   status TEXT NOT NULL DEFAULT 'completed',
   user_id INTEGER
 );
-CREATE INDEX IF NOT EXISTS idx_sales_date ON sales(date);
+
+CREATE INDEX IF NOT EXISTS idx_sales_date
+ON sales(date);
+
 CREATE TABLE IF NOT EXISTS sale_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   sale_id INTEGER NOT NULL REFERENCES sales(id),
@@ -172,6 +281,7 @@ CREATE TABLE IF NOT EXISTS sale_items (
   total REAL NOT NULL,
   cost REAL NOT NULL DEFAULT 0
 );
+
 CREATE TABLE IF NOT EXISTS payments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   party_type TEXT NOT NULL,
@@ -183,6 +293,7 @@ CREATE TABLE IF NOT EXISTS payments (
   user_id INTEGER,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
 CREATE TABLE IF NOT EXISTS recipes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -193,12 +304,15 @@ CREATE TABLE IF NOT EXISTS recipes (
   notes TEXT,
   active INTEGER NOT NULL DEFAULT 1
 );
+
 CREATE TABLE IF NOT EXISTS recipe_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  recipe_id INTEGER NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+  recipe_id INTEGER NOT NULL REFERENCES recipes(id)
+    ON DELETE CASCADE,
   product_id INTEGER NOT NULL REFERENCES products(id),
   qty REAL NOT NULL
 );
+
 CREATE TABLE IF NOT EXISTS production_orders (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   recipe_id INTEGER NOT NULL REFERENCES recipes(id),
@@ -214,13 +328,16 @@ CREATE TABLE IF NOT EXISTS production_orders (
   user_id INTEGER,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
 CREATE TABLE IF NOT EXISTS production_consumption (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  production_id INTEGER NOT NULL REFERENCES production_orders(id),
+  production_id INTEGER NOT NULL
+    REFERENCES production_orders(id),
   product_id INTEGER NOT NULL REFERENCES products(id),
   qty REAL NOT NULL,
   cost REAL NOT NULL
 );
+
 CREATE TABLE IF NOT EXISTS adjustments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   product_id INTEGER NOT NULL REFERENCES products(id),
@@ -234,51 +351,220 @@ CREATE TABLE IF NOT EXISTS adjustments (
 );
 `;
 
-const BACKUP_TABLES = ['settings', 'categories', 'products', 'batches', 'suppliers', 'customers', 'purchases', 'purchase_items',
-  'sales', 'sale_items', 'payments', 'recipes', 'recipe_items', 'production_orders', 'production_consumption', 'adjustments'];
+// ------------------------------------------------------------
+// CORE BACKUP TABLES
+// ------------------------------------------------------------
 
-function hashPassword(pw, salt = crypto.randomBytes(16).toString('hex')) {
-  return `${salt}:${crypto.scryptSync(pw, salt, 64).toString('hex')}`;
+const BACKUP_TABLES = [
+  'settings',
+  'categories',
+  'products',
+  'batches',
+  'suppliers',
+  'customers',
+  'purchases',
+  'purchase_items',
+  'sales',
+  'sale_items',
+  'payments',
+  'recipes',
+  'recipe_items',
+  'production_orders',
+  'production_consumption',
+  'adjustments',
+];
+
+// ------------------------------------------------------------
+// PASSWORD SECURITY
+// ------------------------------------------------------------
+
+function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  if (typeof password !== 'string' || password.length === 0) {
+    throw new Error('Password must be a non-empty string');
+  }
+
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+
+  return `${salt}:${hash}`;
 }
-function verifyPassword(pw, stored) {
-  const [salt, h] = stored.split(':');
-  const test = crypto.scryptSync(pw, salt, 64).toString('hex');
-  return crypto.timingSafeEqual(Buffer.from(h, 'hex'), Buffer.from(test, 'hex'));
+
+function verifyPassword(password, stored) {
+  if (
+    typeof password !== 'string' ||
+    typeof stored !== 'string'
+  ) {
+    return false;
+  }
+
+  const separator = stored.indexOf(':');
+
+  if (separator <= 0) {
+    return false;
+  }
+
+  const salt = stored.slice(0, separator);
+  const storedHash = stored.slice(separator + 1);
+
+  if (!/^[a-f0-9]{128}$/i.test(storedHash)) {
+    return false;
+  }
+
+  try {
+    const calculatedHash = crypto
+      .scryptSync(password, salt, 64)
+      .toString('hex');
+
+    return crypto.timingSafeEqual(
+      Buffer.from(storedHash, 'hex'),
+      Buffer.from(calculatedHash, 'hex')
+    );
+  } catch {
+    return false;
+  }
 }
-async function getSettings(x = db) {
-  const out = {};
-  for (const r of await x.all('SELECT key, value FROM settings')) out[r.key] = r.value;
-  return out;
+
+// ------------------------------------------------------------
+// SETTINGS HELPER
+// ------------------------------------------------------------
+
+async function getSettings(executor = db) {
+  const result = {};
+
+  const rows = await executor.all(
+    'SELECT key, value FROM settings'
+  );
+
+  for (const row of rows) {
+    result[row.key] = row.value;
+  }
+
+  return result;
 }
+
+// ------------------------------------------------------------
+// INITIAL DATABASE SETUP
+// ------------------------------------------------------------
 
 async function init() {
+  // Create all original/core tables.
   await client.executeMultiple(SCHEMA);
-  const users = await db.get('SELECT COUNT(*) c FROM users');
-  if (users.c === 0) {
-    let pw = process.env.IWAY_ADMIN_PASSWORD;
-    if (!pw) {
-      if (onVercel) throw new Error('Set IWAY_ADMIN_PASSWORD in the Vercel project settings before the first visit (it becomes the admin password).');
-      pw = 'admin123';
+
+  // Create the initial administrator if no users exist.
+  const users = await db.get(
+    'SELECT COUNT(*) AS count FROM users'
+  );
+
+  if (Number(users.count) === 0) {
+    let password = process.env.IWAY_ADMIN_PASSWORD;
+
+    if (!password) {
+      if (onVercel) {
+        throw new Error(
+          'Set IWAY_ADMIN_PASSWORD in Vercel project settings before the first visit.'
+        );
+      }
+
+      password = 'admin123';
     }
-    await db.run('INSERT INTO users (username,name,password_hash,role) VALUES (?,?,?,?)', 'admin', 'Owner', hashPassword(pw), 'admin');
-    if (!onVercel) console.log('Created default user  admin / ' + pw + '  (change it in Settings after first login)');
+
+    await db.run(
+      `INSERT INTO users
+        (username, name, password_hash, role)
+       VALUES (?, ?, ?, ?)`,
+      'admin',
+      'Owner',
+      hashPassword(password),
+      'admin'
+    );
+
+    if (!onVercel) {
+      console.log(
+        'Created default user admin / ' +
+        password +
+        ' (change it after first login)'
+      );
+    }
   }
+
+  // Default shop settings.
   const defaults = {
-    shop_name: 'I-way', shop_tagline: 'Grocery & Daily Needs', address: '', phone: '', gstin: '',
-    invoice_prefix: 'IW', receipt_footer: 'Thank you for shopping at I-way!', expiry_alert_days: '30', loyalty_per_100: '1',
+    shop_name: 'I-way',
+    shop_tagline: 'Grocery & Daily Needs',
+    address: '',
+    phone: '',
+    gstin: '',
+    invoice_prefix: 'IW',
+    receipt_footer: 'Thank you for shopping at I-way!',
+    expiry_alert_days: '30',
+    loyalty_per_100: '1',
   };
-  for (const [k, v] of Object.entries(defaults)) await db.run('INSERT OR IGNORE INTO settings (key,value) VALUES (?,?)', k, v);
-  const cats = await db.get('SELECT COUNT(*) c FROM categories');
-  if (cats.c === 0) {
-    for (const c of ['Staples & Grains', 'Oil & Ghee', 'Spices & Masala', 'Snacks & Biscuits', 'Beverages',
-      'Dairy & Eggs', 'Household', 'Personal Care', 'Packed (In-house)', 'Raw Materials'])
-      await db.run('INSERT INTO categories (name) VALUES (?)', c);
+
+  for (const [key, value] of Object.entries(defaults)) {
+    await db.run(
+      `INSERT OR IGNORE INTO settings (key, value)
+       VALUES (?, ?)`,
+      key,
+      value
+    );
+  }
+
+  // Default product categories.
+  const categories = await db.get(
+    'SELECT COUNT(*) AS count FROM categories'
+  );
+
+  if (Number(categories.count) === 0) {
+    const defaultCategories = [
+      'Staples & Grains',
+      'Oil & Ghee',
+      'Spices & Masala',
+      'Snacks & Biscuits',
+      'Beverages',
+      'Dairy & Eggs',
+      'Household',
+      'Personal Care',
+      'Packed (In-house)',
+      'Raw Materials',
+    ];
+
+    for (const category of defaultCategories) {
+      await db.run(
+        'INSERT INTO categories (name) VALUES (?)',
+        category
+      );
+    }
   }
 }
+
+// ------------------------------------------------------------
+// INITIALIZATION PROMISE
+// ------------------------------------------------------------
+
 let readyPromise = null;
+
 function ready() {
-  if (!readyPromise) readyPromise = init().catch((e) => { readyPromise = null; throw e; });   // retry next request if it failed
+  if (!readyPromise) {
+    readyPromise = init().catch((error) => {
+      // Allow a later request to retry initialization.
+      readyPromise = null;
+      throw error;
+    });
+  }
+
   return readyPromise;
 }
 
-module.exports = { db, tx, ready, hashPassword, verifyPassword, getSettings, BACKUP_TABLES, DB_FILE };
+// ------------------------------------------------------------
+// EXPORTS
+// ------------------------------------------------------------
+
+module.exports = {
+  db,
+  tx,
+  ready,
+  hashPassword,
+  verifyPassword,
+  getSettings,
+  BACKUP_TABLES,
+  DB_FILE,
+};
